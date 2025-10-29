@@ -1,0 +1,468 @@
+---
+title: "Generative AI Exposure Assessment: Indiana Counties"
+subtitle: "A Workforce and Economic Development Analysis"
+author: "Riley Hudelson-Zipper"
+date: today
+format:
+  html:
+    theme: flatly
+    toc: true
+    toc-location: left
+    code-fold: true
+    code-summary: "Show code"
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r setup}
+#| include: false
+
+# Load required libraries
+library(dplyr)
+library(ggplot2)
+library(readxl)
+library(kableExtra)
+library(plotly)
+library(DT)
+library(sf)
+library(tigris)
+library(viridis)
+
+# Get Indiana county boundaries (this downloads from Census Bureau)
+options(tigris_use_cache = TRUE)
+indiana_counties <- counties(state = "18", cb = TRUE)
+
+# Load the data
+county_scores <- read_excel("County AI Scores.xlsx")
+industry_scores <- read_excel("County-Industry AI Scores.xlsx")
+
+# Set theme for all plots
+theme_set(theme_minimal() + 
+  theme(plot.title = element_text(size = 14, face = "bold"),
+        plot.subtitle = element_text(size = 12)))
+```
+
+# Executive Summary
+
+**Key Finding**: Indiana counties show moderate AI exposure ranging from 48.8 to 62.7 on a 100-point composite scale, indicating manageable but significant workforce preparation needs.
+
+**Strategic Implications**:
+
+-   **Range of Impact**: 13.9-point spread indicates meaningful county-level variation
+
+-   **Preparation Window**: Most counties have 2-5 years to adapt workforce strategies
+
+-   **Resource Priority**: Language modeling exposure shows highest variation (SD: 3.4), suggesting targeted intervention opportunities
+
+```{r summary-stats}
+# Calculate key summary statistics
+summary_stats <- county_scores %>%
+  summarise(
+    counties_analyzed = n(),
+    avg_composite = round(mean(county_composite_ai_exposure, na.rm = TRUE), 1),
+    composite_range = paste(round(min(county_composite_ai_exposure, na.rm = TRUE), 1), 
+                           "to", 
+                           round(max(county_composite_ai_exposure, na.rm = TRUE), 1)),
+    high_exposure_counties = sum(county_composite_ai_exposure > 60, na.rm = TRUE),
+    total_employment = sum(total_employment, na.rm = TRUE)
+  )
+
+kable(summary_stats, 
+      col.names = c("Counties", "Avg Composite Score", "Score Range", 
+                    "High Exposure (>60)", "Total Employment"),
+      format.args = list(big.mark = ","),
+      caption = "Indiana AI Exposure Summary Statistics") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+# Methodology Overview
+
+This analysis combines three data sources to create county-specific AI exposure scores:
+
+**Data Integration**:
+
+1.  **Lightcast Employment Data**: 2.7M Indiana jobs across 909 industries
+
+2.  **County Staffing Patterns**: Occupation-industry matrices for each county
+
+3.  **Felten AI Scores**: Generative AI exposure by occupation and industry
+
+**Key Innovation**: Rather than applying generic industry scores, this analysis accounts for county-specific occupational compositions. The same industry can have different AI exposure across counties based on local staffing patterns.
+
+There are two types of AI scores that are combined to produce a composite score by county and industry**:**
+
+1.  **Image Generation AI Exposure**: Measures how susceptible occupations are to being augmented or replaced by AI systems that create visual content - think tools like DALL-E, Midjourney, or Stable Diffusion. High scores indicate jobs where workers currently spend significant time on tasks like graphic design, illustration, photo editing, or visual content creation that AI image generators can now perform.
+
+2.  **Language Modeling AI Exposure**: Measures exposure to AI systems that understand and generate text - like ChatGPT, Claude, or GPT-5. High scores indicate occupations involving substantial writing, analysis, research, communication, or information processing tasks that large language models can augment or automate.
+
+The two scores are combined to calculate a **composite AI score**, which is an employment-weighted average of the two AI score types.
+
+The full calculation flow:
+
+1.  **Occupation level**: Each occupation has an image gen and language modeling score (0-100 scale).
+
+2.  **Industry level**: For each county-industry combination:
+
+    -   Weight each occupation's AI scores by its employment share within that industry
+    -   Average the two AI types `(image_gen + language_modeling) / 2`
+
+3.  **County level**:
+
+    -   Weight each industry's composite score by its employment share within the county
+    -   Final county score = employment-weighted average of all industry composite scores
+
+**Why These Measure AI Risk**: These scores specifically focus on *generative AI* capabilities that have rapidly advanced in the past 2-3 years, rather than traditional automation or robotics. The Felten, et al research identifies which job tasks are most exposed to these new AI capabilities, providing a more current and relevant assessment of workforce disruption potential than older automation studies.
+
+**Complementary Coverage**: Image generation primarily affects creative, design, and visual communication roles, while language modeling impacts knowledge work, analysis, and text-based tasks. Together, they capture the breadth of generative AI's current capabilities and provide a comprehensive view of which occupations face the most immediate AI-driven change.
+
+**Coverage**: 92 Indiana counties representing `r scales::comma(sum(county_scores$total_employment))` jobs.
+
+# Statewide Patterns
+
+## County Distribution
+
+```{r county-distribution}
+#| fig-cap: "Distribution of County Composite AI Exposure Scores"
+
+# Distribution of composite AI scores
+p1 <- ggplot(county_scores, aes(x = county_composite_ai_exposure)) +
+  geom_histogram(bins = 15, fill = "steelblue", alpha = 0.7, color = "white") +
+  geom_vline(aes(xintercept = mean(county_composite_ai_exposure)), 
+             color = "red", linetype = "dashed", size = 1) +
+  labs(title = "Distribution of County AI Exposure Scores",
+       subtitle = "Most counties cluster in moderate exposure range (55-60)",
+       x = "Composite AI Exposure Score",
+       y = "Number of Counties") +
+  annotate("text", x = mean(county_scores$county_composite_ai_exposure) + 2, 
+           y = 15, label = paste("Mean:", round(mean(county_scores$county_composite_ai_exposure), 1)), 
+           color = "red")
+
+ggplotly(p1)
+```
+
+::: callout-tip
+## Key Insight
+
+In this right-skewed distribution, most counties (59 out of 92) have a composite AI exposure score of less than 56, which is around the mean. Just a few high-exposure counties are pulling the mean upward.
+:::
+
+## County Heat Map
+
+```{r county-heat-map}
+
+#| fig-cap: "Heatmap of County Composite AI Exposure Scores"
+
+# Merge with your AI exposure data
+county_map_data <- indiana_counties %>%
+  left_join(county_scores, by = c("GEOID" = "county_fips"))
+
+# Interactive version with county names on hover
+county_heat_interactive <- county_map_data %>%
+  ggplot() +
+  geom_sf(aes(fill = county_composite_ai_exposure, 
+              text = paste0(county_name, " County<br>",
+                          "AI Score: ", round(county_composite_ai_exposure, 1), "<br>",
+                          "Employment: ", scales::comma(total_employment))), 
+          color = "white", size = 0.3) +
+  scale_fill_viridis_c(name = "AI Exposure\nScore", option = "plasma") +
+  theme_void() +
+  theme(legend.position = "right")
+
+ggplotly(county_heat_interactive, tooltip = "text")
+
+```
+
+## Component Analysis
+
+```{r component-analysis}
+#| fig-cap: "Image Generation vs. Language Modeling Exposure by County"
+
+# Image Generation vs Language Modeling
+p2 <- ggplot(county_scores, aes(x = county_image_gen_exposure, 
+                               y = county_language_model_exposure)) +
+  geom_point(aes(size = total_employment), alpha = 0.6, color = "steelblue") +
+  geom_smooth(method = "lm", se = TRUE, color = "red", alpha = 0.3) +
+  labs(title = "Image Generation vs Language Modeling Exposure",
+       subtitle = "County-level comparison with employment size",
+       x = "Image Generation Exposure",
+       y = "Language Modeling Exposure",
+       size = "Total Employment") +
+  scale_size_continuous(labels = scales::comma)
+
+ggplotly(p2)
+```
+
+::: callout-tip
+## Key Insight
+
+There is a strong positive relationship between counties with high language modeling exposure and image generation exposure.
+:::
+
+# County Analysis
+
+## Highest Exposure Counties
+
+```{r top-counties}
+top_counties <- county_scores %>%
+  arrange(desc(county_composite_ai_exposure)) %>%
+  head(10) %>%
+  select(county_name, county_composite_ai_exposure, county_image_gen_exposure, 
+         county_language_model_exposure, total_employment, industries_matched) %>%
+  mutate(
+    total_employment = scales::comma(total_employment),
+    across(contains("exposure"), ~round(.x, 1))
+  )
+
+kable(top_counties,
+      col.names = c("County", "Composite", "Image Gen", "Language Model", 
+                    "Employment", "Industries"),
+      caption = "Top 10 Counties by AI Exposure") %>%
+  kable_styling(bootstrap_options = c("striped", "hover")) %>%
+  row_spec(1:3, bold = TRUE, color = "white", background = "#d73027")
+```
+
+## Lowest Exposure Counties
+
+```{r bottom-counties}
+bottom_counties <- county_scores %>%
+  arrange(county_composite_ai_exposure) %>%
+  head(10) %>%
+  select(county_name, county_composite_ai_exposure, county_image_gen_exposure, 
+         county_language_model_exposure, total_employment, industries_matched) %>%
+  mutate(
+    total_employment = scales::comma(total_employment),
+    across(contains("exposure"), ~round(.x, 1))
+  )
+
+kable(bottom_counties,
+      col.names = c("County", "Composite", "Image Gen", "Language Model", 
+                    "Employment", "Industries"),
+      caption = "Bottom 10 Counties by AI Exposure") %>%
+  kable_styling(bootstrap_options = c("striped", "hover")) %>%
+  row_spec(1:3, bold = TRUE, color = "white", background = "#4575b4")
+```
+
+::: callout-important
+## Analysis Notes
+
+-   Most of the low-exposure counties are rural, with the exception of Boone County, which is located in the Indy MSA.
+-   There are fewer geographic patterns with the high-exposure counties, though most of them are part of metro areas.
+-   Martin County, in particular, stands out as the county with the highest AI exposure score. The high score of this small county is driven by its high employment share (\~29%; LQ of 8.5) in Engineering Services (NAICS 541330), which has a high Image Generation Exposure score based on its staffing patterns.
+-   Given Ohio County's high employment in hospitality, thanks to the Rising Sun Casino Resort, it was surprising that it scored so high on AI exposure. This example underlines the importance of not blindly relying on the AI exposure scores for workforce planning; local knowledge is imperative.
+:::
+
+# Industry Analysis
+
+## High-Impact County-Industry Combinations
+
+These are the 50 county-industry combinations with employment greater than 10 with the highest composite AI exposure scores.
+
+```{r high-impact-industries}
+high_impact <- industry_scores %>%
+  filter(employment >= 10) %>%
+  arrange(desc(industry_composite_score)) %>%
+  head(50) %>%
+  select(county_name, naics_6digit, industry_title, employment, 
+         industry_composite_score, industry_image_gen_score, industry_language_model_score) %>%
+  mutate(
+    employment = scales::comma(employment, accuracy = 1),
+    across(contains("score"), ~round(.x, 1))
+  )
+
+datatable(high_impact,
+          colnames = c("County", "NAICS", "Industry", "Employment", 
+                      "Composite", "Image Gen", "Language Model"),
+          caption = "Highest AI Exposure County-Industry Combinations",
+          options = list(pageLength = 15, scrollX = TRUE))
+```
+
+## County-Specific Industry Variation Example
+
+```{r industry-variation-example}
+# Example: Same industry across different counties
+example_naics <- industry_scores %>%
+  count(naics_6digit, sort = TRUE) %>%
+  filter(naics_6digit == "541211") %>%
+  slice(1) %>%
+  pull(naics_6digit)
+
+variation_example <- industry_scores %>%
+  filter(naics_6digit == example_naics) %>%
+  arrange(desc(industry_composite_score)) %>%
+  select(county_name, industry_title, employment, industry_composite_score, 
+         top_occupation, top_occ_share) %>%
+  mutate(
+    employment = scales::comma(employment, accuracy = 1),
+    industry_composite_score = round(industry_composite_score, 1),
+    top_occ_share = scales::percent(top_occ_share)
+  )
+
+datatable(variation_example,
+      colnames = c("County", "Industry", "Employment", "AI Score", 
+                    "Top Occupation", "Occ Share"),
+      caption = paste("County Variation Example: NAICS", example_naics),
+      options = list(pageLength = 15, scrollX = TRUE))
+
+# kable(variation_example,
+#       col.names = c("County", "Industry", "Employment", "AI Score", 
+#                     "Top Occupation", "Occ Share"),
+#       caption = paste("County Variation Example: NAICS", example_naics)) %>%
+#   kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+::: callout-note
+## Technical Note
+
+This variation demonstrates how county-specific occupational staffing patterns create realistic local differences in AI exposure, even within the same industry classification.
+:::
+
+# Strategic Implications
+
+## Priority Counties for Workforce Development
+
+```{r priority-matrix}
+# Create priority matrix based on exposure and employment
+county_priority <- county_scores %>%
+  mutate(
+    exposure_tier = case_when(
+      county_composite_ai_exposure > 60 ~ "High Exposure",
+      county_composite_ai_exposure > 55 ~ "Moderate Exposure", 
+      TRUE ~ "Low Exposure"
+    ),
+    employment_tier = case_when(
+      total_employment > 100000 ~ "Large",
+      total_employment > 25000 ~ "Medium",
+      TRUE ~ "Small"
+    ),
+    priority = case_when(
+      exposure_tier == "High Exposure" & employment_tier %in% c("Large", "Medium") ~ "Priority 1",
+      exposure_tier == "High Exposure" & employment_tier == "Small" ~ "Priority 2", 
+      exposure_tier == "Moderate Exposure" & employment_tier == "Large" ~ "Priority 2",
+      TRUE ~ "Monitor"
+    )
+  ) %>%
+  count(priority, exposure_tier, employment_tier) %>%
+  arrange(desc(n))
+
+kable(county_priority,
+      col.names = c("Priority Level", "Exposure Tier", "Employment Size", "Counties"),
+      caption = "County Prioritization for Workforce Programs") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+## Recommended Actions
+
+::: panel-tabset
+## Immediate (0-1 years)
+
+**Workforce Assessment & Communication**
+
+-   Conduct skills inventories in high-exposure counties (\>60 composite score) to identify workers in vulnerable occupations.
+
+-   Launch public information campaigns explaining AI as a "change multiplier" rather than a job-loss multiplier; emphasize augmentation over replacement.
+
+-   Partner with higher education institutions to assess current curriculum gaps in AI literacy. IU's GenAI 101 course for students, faculty, and staff is a great example of this. How can we expand this model beyond just those affiliated with IU?
+
+**Targeted Support for High-Risk Workers**
+
+-   Prioritize retraining and upskilling programs for occupations with high AI exposure.
+
+-   Focus on counties with both high AI exposure scores AND large employment bases for maximum impact, but don't forget about more rural areas.
+
+## Medium-term (1-3 years)
+
+**Education System Adaptation**
+
+-   AI training courses like IU's are a great start, but AI tools training should be incorporated into existing programs and curricula, as well.
+
+-   Create industry-specific AI adoption workshops; manufacturing-centric counties need different approaches than service-centric counties.
+
+-   Leverage existing partnerships between higher ed and industry (and develop new ones) for continuing AI skills education.
+
+**Economic Development Strategy**
+
+-   Support high-exposure counties in becoming "AI adoption hubs", turning risk into competitive advantage.
+
+-   Leverage existing regional coordination between counties (like READI) for shared resources.
+
+**Industry-Specific Interventions**
+
+-   Target the county-industry combination showing highest exposure scores from the analysis.
+
+-   Work with employers in these combinations to develop internal AI training programs.
+
+-   Create sector-specific transition pathways based on the staffing patterns and AI exposure scores data.
+
+## Long-term (3-5 years)
+
+**Regional Economic Retooling**
+
+-   Develop "AI-resilient" industry attraction strategies for regions showing lower AI exposure scores or regions that have invested in AI tools-focused upskilling for their workforce.
+
+-   Create innovation districts in high-exposure urban counties (e.g., 16Tech in Marion County, The Mill in Monroe County, etc.) while strengthening legacy industries in rural areas.
+
+**Workforce Pipeline Development**
+
+-   Augment and enhance K-12 curriculum to emphasis skills that complement rather than compete with AI.
+
+-   Establish permanent "future of work" monitoring based on this methodology; the methodology should be flexible enough to change as new approaches come online.
+
+-   Build predictive capacity to identify emerging AI exposure patterns.
+
+**Policy Framework**
+
+-   Develop county-specific economic development incentives based on AI exposure profiles.
+
+-   Create portable benefits systems that support workers transitioning between jobs and industries.
+
+-   Establish data sharing agreements to continuously update the staffing patterns analysis.
+:::
+
+::: callout-important
+## Key Insight
+
+The moderate range of AI exposure scores (\~48 at the low end to \~63 at the high end) suggests that Indiana has time to adapt thoughtfully rather than react in crisis mode. The county-level variation provides a roadmap for targeted, regionally-informed interventions rather than one-size-fits-all approaches.
+:::
+
+# Technical Appendix
+
+## Methodology Details
+
+The analysis uses a three-step process to calculate county-specific AI exposure:
+
+1.  **Occupation-Level Scoring**: Felten generative AI scores normalized to 0-100 scale
+2.  **County-Industry Weighting**: Occupational compositions within each county-industry combination
+3.  **County Aggregation**: Employment-weighted average across all industries in each county
+
+## Data Coverage
+
+```{r coverage-stats}
+coverage <- data.frame(
+  Metric = c("Counties Analyzed", "Total Employment", "Industries Matched", 
+             "Avg Industries per County", "Employment Coverage"),
+  Value = c("92", 
+            scales::comma(sum(county_scores$total_employment)),
+            length(unique(industry_scores$naics_6digit)),
+            round(mean(county_scores$industries_matched), 1),
+            "~85% of Indiana workforce")
+)
+
+kable(coverage, caption = "Analysis Coverage Summary") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+## Limitations
+
+-   **Timing**: Reflects current occupational structures, not future adaptations
+
+-   **Scope**: Focuses on generative AI; excludes other automation technologies
+
+-   **Resolution**: 6-digit NAICS level; some industry heterogeneity remains
+
+-   **Dynamic Effects**: Does not model feedback effects or job creation
+
+------------------------------------------------------------------------
+
+*Analysis conducted using county-specific staffing patterns from Lightcast and generative AI exposure scores from Felten, Raj, et al. For questions about methodology or data access, contact Riley Hudelson-Zipper at zipperr\@iu.edu.*
